@@ -66,13 +66,24 @@ function rootSpace(lo: number, hi: number, n: number): number[] {
   return xs
 }
 
+/** Real roots (ascending) of a general monic cubic x³ + P·x² + Q·x + R. */
+export function cubicRootsGeneral(P: number, Q: number, R: number): number[] {
+  // depress via x = u − P/3  →  u³ + A·u + B
+  const A = Q - (P * P) / 3
+  const B = (2 * P ** 3) / 27 - (P * Q) / 3 + R
+  return cubicRealRoots(A, B)
+    .map((u) => u - P / 3)
+    .sort((x, y) => x - y)
+}
+
 /**
- * The real locus of y² = x³ + a·x + b as drawable components. The oval (if any)
- * is a closed loop; the unbounded branch is an open arc clipped at `xMax`.
+ * Real locus of Y² = x³ + P·x² + Q·x + R as (x, Y) components — the shared core.
+ * The oval (three real roots) is a closed loop; the unbounded branch is an open
+ * arc clipped at `xMax`. Samples cluster toward the roots (vertical tangents).
  */
-export function realEllipticCurve(a: number, b: number, opts: RealCurveOptions = {}): RealComponent[] {
-  const roots = cubicRealRoots(a, b)
-  const f = (x: number): number => x * x * x + a * x + b
+function realCubicLocus(P: number, Q: number, R: number, opts: RealCurveOptions = {}): RealComponent[] {
+  const roots = cubicRootsGeneral(P, Q, R)
+  const f = (x: number): number => x * x * x + P * x * x + Q * x + R
   const yUp = (x: number): number => Math.sqrt(Math.max(0, f(x)))
   const n = opts.samples ?? 200
   const rMin = roots[0]!
@@ -100,4 +111,35 @@ export function realEllipticCurve(a: number, b: number, opts: RealCurveOptions =
   }
 
   return comps
+}
+
+/**
+ * The real locus of the short curve y² = x³ + a·x + b, as drawable components.
+ * The oval (if any) is a closed loop; the unbounded branch is an open arc.
+ */
+export function realEllipticCurve(a: number, b: number, opts: RealCurveOptions = {}): RealComponent[] {
+  return realCubicLocus(0, a, b, opts)
+}
+
+/** The five Weierstrass coefficients [a₁, a₂, a₃, a₄, a₆]. */
+export type WeierstrassAi = [number, number, number, number, number]
+
+/**
+ * The real locus of a GENERAL Weierstrass curve
+ *   y² + a₁·x·y + a₃·y = x³ + a₂·x² + a₄·x + a₆
+ * in the (x, y) plane. Completing the square Y = y + (a₁x+a₃)/2 turns the left
+ * side into Y², leaving Y² = x³ + P·x² + Q·x + R; draw that, then shear each
+ * point back by y = Y − (a₁x+a₃)/2. (The shear is what TILTS Tate-form fibers —
+ * kept on purpose, it's the character of the X₁(5) family picture.)
+ */
+export function realWeierstrassCurve(ai: WeierstrassAi, opts: RealCurveOptions = {}): RealComponent[] {
+  const [a1, a2, a3, a4, a6] = ai
+  const P = a2 + (a1 * a1) / 4
+  const Q = a4 + (a1 * a3) / 2
+  const R = a6 + (a3 * a3) / 4
+  const shear = (x: number, Y: number): number => Y - (a1 * x + a3) / 2
+  return realCubicLocus(P, Q, R, opts).map((c) => ({
+    closed: c.closed,
+    points: c.points.map(([x, Y]) => [x, shear(x, Y)] as Pt),
+  }))
 }

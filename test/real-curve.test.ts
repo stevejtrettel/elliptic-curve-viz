@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { cubicRealRoots, realEllipticCurve } from '@/math/elliptic'
+import { cubicRealRoots, realEllipticCurve, realWeierstrassCurve, type WeierstrassAi } from '@/math/elliptic'
 
 /** Cases spanning the two topological types (by sign of −4a³−27b²). */
 const THREE_ROOT = [
@@ -64,6 +64,24 @@ describe('realEllipticCurve', () => {
       for (const comp of realEllipticCurve(a, b)) {
         for (const [x, y] of comp.points) {
           expect(Math.abs(y * y - (x ** 3 + a * x + b))).toBeLessThan(1e-6)
+        }
+      }
+    }
+  })
+})
+
+describe('realWeierstrassCurve (general form, X₁(5) family)', () => {
+  // ai5x1(t) = [1−t, −t, −t, 0, 0]: the Tate normal form of the universal curve.
+  const ai5x1 = (t: number): WeierstrassAi => [1 - t, -t, -t, 0, 0]
+  const ellcurve = ([a1, a2, a3, a4, a6]: WeierstrassAi, x: number, y: number): number =>
+    y * y + a1 * x * y + a3 * y - (x ** 3 + a2 * x ** 2 + a4 * x + a6)
+
+  it('every sampled point satisfies the general Weierstrass equation', () => {
+    for (const t of [-2, -1.5, -1, -0.5, 0.1]) {
+      const ai = ai5x1(t)
+      for (const comp of realWeierstrassCurve(ai, { xMax: 3, samples: 120 })) {
+        for (const [x, y] of comp.points) {
+          expect(Math.abs(ellcurve(ai, x, y))).toBeLessThan(1e-5)
         }
       }
     }
