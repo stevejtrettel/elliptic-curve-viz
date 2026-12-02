@@ -3,4 +3,5 @@
  * matchLattices(τ, A, L) → { g ∈ SL₂(ℤ), λ ∈ ℂ } replaces every hand-written tau.js.
  */
 export * from './lattice'
+export * from './branch'
 export * from './match'

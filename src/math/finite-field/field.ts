@@ -12,6 +12,14 @@
 /** Homogeneous coordinates [X:Y:Z] in canonical (normalize'd) form. */
 export type ProjectivePoint = [number, number, number]
 
+/** Trial division — the primes here are small (typed by hand, ≤ a few thousand). */
+export function isPrime(n: number): boolean {
+  if (!Number.isInteger(n) || n < 2) return false
+  if (n % 2 === 0) return n === 2
+  for (let d = 3; d * d <= n; d += 2) if (n % d === 0) return false
+  return true
+}
+
 export class FiniteField {
   readonly p: number
 

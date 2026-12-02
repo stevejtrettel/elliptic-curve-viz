@@ -47,10 +47,66 @@ export interface SolveOptions {
    * whatever you pass is used; an (n, skew) the solve can't realize returns [].
    */
   skew?: number
-  /** How many candidates to return (default 6). */
+  /** How many candidates to return (default 6). See solveProfileCurve on ordering. */
   maxCandidates?: number
-  /** HopfTorus sample count used for achieved values (default 512). */
+  /**
+   * Resolution of the SOLVE: how finely the area/length integrals are sampled
+   * while hitting the target (A, L). Default 512.
+   */
   samples?: number
+  /**
+   * Resolution of the RETURNED TORUS, if it should differ from the solve.
+   * Defaults to `samples`.
+   *
+   * These are separate because they are paid at different times. `samples` is
+   * paid once, here — and it is cheap: the Newton solve is a couple of ms even
+   * at 512. `torusSamples` fixes the torus's spectral interpolants, so it is
+   * paid at construction (~41 ms at 512, ~7 ms at 128) and then again inside
+   * EVERY subsequent hopf.rollUp, whose cost is linear in it, for as long as
+   * that torus lives. An animation folding a 96² sheet calls rollUp ~9000 times
+   * a frame: 512 costs ~70 ms/frame against ~19 ms at 128.
+   *
+   * ACCURACY, HONESTLY. `achieved` is measured ON the returned torus, so when
+   * torusSamples equals samples the solve is graded by the same discretization
+   * it optimized, and residual comes back ~1e-14 — self-consistent, not
+   * necessarily true. Setting torusSamples BELOW samples grades it on a
+   * different grid and exposes the real discretization error: ~1e-3 in τ′ at
+   * 128 against 512. The geometry error is the same either way; only the
+   * reporting differs. So a light torus is fine for interaction (0.1% of shape
+   * is invisible), and matching resolutions is what you want for a final
+   * figure — but do not read a matched residual as proof of accuracy.
+   */
+  torusSamples?: number
+}
+
+export interface DirectSolveOptions extends SolveOptions {
+  /** Pin the lobe count. Ignored by the enumerating solver's stratum search. */
+  n?: number
+  /**
+   * Choose the lobe count to land the wave amplitude b near this value, instead
+   * of taking the fewest lobes that converge.
+   *
+   * WHY THE DEFAULT IS UGLY. The stratum search returns the FIRST n that
+   * works — the fewest lobes — and for a fixed (A, L) fewer lobes must each
+   * swing further: at τ′ = 0.3 + 1.2i the family runs from n = 4 with b = 0.881
+   * (an amplitude of 50° in φ) down to n = 14 with b = 0.242. The cheapest
+   * answer is therefore the most violent-looking curve in the family, every
+   * time. Targeting an amplitude instead picks n = 7 at b = 0.490 there, which
+   * is the same neighbourhood as hand-tuned profile curves (~0.4–0.55).
+   *
+   * Ignored when `n` is pinned, or on the region boundary where the curve is a
+   * latitude circle and has no amplitude to choose.
+   */
+  targetAmplitude?: number
+  /**
+   * Try this lobe count first, and fall back to the normal choice if it does
+   * not converge. Unlike `n`, which pins and fails, this is a preference.
+   *
+   * Every (A, L) has a MINIMUM lobe count below which no curve in the family
+   * fits — at Im τ′ = 1.4 nothing under n = 4 exists — so a fixed table of
+   * lobes per region has to degrade rather than blank out.
+   */
+  preferredLobes?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -168,11 +224,6 @@ interface Representative {
   flip: boolean
 }
 
-function inRegion(t: Complex): boolean {
-  const dx = t.re - 0.5
-  return t.re > REGION_TOL && t.re <= 0.5 + REGION_TOL && dx * dx + t.im * t.im >= 0.25 - REGION_TOL
-}
-
 /**
  * All τ′ = g·τ in the realizable region with Im τ′ ≥ Im(reduced τ)/bound,
  * i.e. |c·τ₀ + d|² ≤ bound over coprime (c, d); Re is T-shifted into (−½, ½]
@@ -211,7 +262,7 @@ function enumerateRepresentatives(tau: Complex, bound: number): Representative[]
       } else if (t1.re < REGION_TOL) {
         continue // Re ≈ 0: rectangular classes appear via their boundary-circle representative
       }
-      if (!inRegion(tp)) continue
+      if (!inRealizableRegion(tp)) continue
       const key = `${tp.re.toFixed(9)},${tp.im.toFixed(9)}`
       if (seen.has(key)) continue
       seen.add(key)
@@ -230,36 +281,155 @@ function gcdInt(a: number, b: number): number {
 // The solver
 // ---------------------------------------------------------------------------
 
+/** Is τ′ in the realizable region {0 < Re τ′ ≤ ½} ∖ {|τ′ − ½| < ½}? */
+export function inRealizableRegion(t: Complex): boolean {
+  const dx = t.re - 0.5
+  return t.re > REGION_TOL && t.re <= 0.5 + REGION_TOL && dx * dx + t.im * t.im >= 0.25 - REGION_TOL
+}
+
+/** A τ′ solved, with the torus that measured it. */
+export interface DirectSolution {
+  candidate: Candidate
+  /** Built at `torusSamples` — handed back so callers need not rebuild it. */
+  torus: HopfTorus
+}
+
 /**
- * Solve for profile curves realizing the lattice class of τ. Returns candidates
- * sorted by achieved L ascending (DESIGN policy: fattest torus first).
+ * Largest lobe count the stratum search will try.
+ *
+ * The tall thin corner of the realizable region — small Re τ′, large Im τ′, a
+ * long curve enclosing little area — needs a lot of wiggles: τ′ = 0.1 + 2.2i is
+ * realized first at n = 13. At the old cap of 8, 28% of a sampled region was
+ * mathematically realizable but returned nothing, so a caller dragging through
+ * moduli space would hit dead zones with no reason given.
+ *
+ * Raising it cannot change an existing result: the search returns the FIRST n
+ * that converges, so everything solvable at n ≤ 8 still solves at n ≤ 8 and to
+ * the same curve. It only costs more where the old code was going to fail.
+ */
+const N_MAX = 24
+
+/**
+ * Solve ONE representative and package it. The single place a Candidate is
+ * built, so the direct and enumerating entry points cannot drift apart.
+ */
+function solveRepresentative(
+  tauPrime: Complex,
+  rep: { g: Mat2Z; flip: boolean },
+  opts: SolveOptions,
+): DirectSolution | null {
+  const samples = opts.samples ?? 512
+  const targetA = 4 * Math.PI * tauPrime.re
+  const targetL = 4 * Math.PI * tauPrime.im
+  const solved = solveStrata(tauPrime, targetA, targetL, opts.n, opts.skew ?? 0, N_MAX, samples)
+  if (!solved) return null
+
+  let torus: HopfTorus
+  try {
+    torus = new HopfTorus(solved.curve, { samples: opts.torusSamples ?? samples })
+  } catch {
+    return null // the profile left the chart (φ ∉ (0, π)) — not a usable torus
+  }
+  const achieved = { A: torus.area, L: torus.length }
+  return {
+    torus,
+    candidate: {
+      curve: solved.curve,
+      rep,
+      n: solved.n,
+      stratum: solved.stratum,
+      achieved,
+      residual: (Math.abs(achieved.A - targetA) + Math.abs(achieved.L - targetL)) / (targetA + targetL),
+      tauPrime: new Complex(achieved.A, achieved.L).scale(1 / (4 * Math.PI)),
+    },
+  }
+}
+
+/**
+ * Solve for a profile curve realizing τ′ DIRECTLY — no SL₂(ℤ) enumeration.
+ *
+ * solveProfileCurve answers "which embeddings realize the lattice class of τ?",
+ * and to do it it searches representatives. A caller that is DRAGGING the
+ * parallelogram already knows the answer: it is holding (ω₁, ω₂) = 2π·(1, τ′),
+ * so the representative is the identity and the only question is which profile
+ * curve has area 4π·Re τ′ and length 4π·Im τ′. Skipping the search is not an
+ * approximation — it is declining to look for something already in hand — and
+ * it is the difference between ~100 ms and a few ms per frame.
+ *
+ * Returns null when τ′ is outside the realizable region or no lobe count in
+ * range converges. τ′ ON the region boundary is a latitude circle (closed form).
+ */
+export function solveProfileAt(tauPrime: Complex, opts: DirectSolveOptions = {}): DirectSolution | null {
+  if (!inRealizableRegion(tauPrime)) return null
+  const rep = { g: Mat2Z.ID, flip: false }
+  if (opts.n === undefined && opts.preferredLobes !== undefined) {
+    const wanted = solveRepresentative(tauPrime, rep, { ...opts, n: opts.preferredLobes })
+    if (wanted) return wanted
+  }
+  const n = opts.n ?? pickLobeCount(tauPrime, opts)
+  return solveRepresentative(tauPrime, rep, n === undefined ? opts : { ...opts, n })
+}
+
+/**
+ * The lobe count whose wave amplitude sits closest to `targetAmplitude`, or
+ * undefined to leave the choice to the stratum search.
+ *
+ * Scans with solveStrata alone — no HopfTorus per candidate, which is the
+ * expensive part — so the whole sweep costs about as much as one full solve.
+ */
+function pickLobeCount(tauPrime: Complex, opts: DirectSolveOptions): number | undefined {
+  const target = opts.targetAmplitude
+  if (target === undefined) return undefined
+  const samples = opts.samples ?? 512
+  const targetA = 4 * Math.PI * tauPrime.re
+  const targetL = 4 * Math.PI * tauPrime.im
+
+  let best: number | undefined
+  let bestMiss = Infinity
+  for (let n = 1; n <= N_MAX; n++) {
+    const solved = solveStrata(tauPrime, targetA, targetL, n, opts.skew ?? 0, N_MAX, samples)
+    if (!solved) continue
+    // A latitude circle is the whole answer on the boundary and has no
+    // amplitude to tune; take it and stop looking.
+    if (!(solved.curve instanceof WavyCircle)) return n
+    const miss = Math.abs(solved.curve.b - target)
+    if (miss < bestMiss) {
+      bestMiss = miss
+      best = n
+    }
+  }
+  return best
+}
+
+/**
+ * Solve for profile curves realizing the lattice class of τ, over every SL₂(ℤ)
+ * representative that lands in the realizable region. Each representative is a
+ * genuinely different embedding of the same lattice class.
+ *
+ * ORDER IS A POLICY, NOT AN IDENTITY: candidates come back sorted by achieved L
+ * ascending — fattest torus first (DESIGN §5.4). So `maxCandidates: 1` means
+ * "the fattest embedding", NOT "the representative nearest the τ I passed", and
+ * those are usually different points of the upper half-plane. If you know which
+ * τ′ you want, call solveProfileAt with it; if you want to choose among
+ * embeddings, take several and pick on `tauPrime`.
  */
 export function solveProfileCurve(tau: Complex, opts: SolveOptions = {}): Candidate[] {
   const maxCandidates = opts.maxCandidates ?? 6
-  const skew = opts.skew ?? 0
-  const samples = opts.samples ?? 512
-  const nMax = 8
 
+  // Widen the search until enough representatives solve. Enumeration is cheap
+  // and monotone (each bound's set contains the last), while SOLVING is the
+  // expensive part — so results accumulate across bounds and each τ′ is solved
+  // at most once. The final set is identical to re-solving from scratch at the
+  // largest bound reached, for a fraction of the Newton iterations.
   const candidates: Candidate[] = []
+  const solvedAt = new Set<string>()
   for (let bound = 4; bound <= 64 && candidates.length < maxCandidates; bound *= 2) {
-    candidates.length = 0
     for (const rep of enumerateRepresentatives(tau, bound)) {
-      const targetA = 4 * Math.PI * rep.tauPrime.re
-      const targetL = 4 * Math.PI * rep.tauPrime.im
-      const solved = solveStrata(rep.tauPrime, targetA, targetL, opts.n, skew, nMax, samples)
-      if (!solved) continue
-      const torus = new HopfTorus(solved.curve, { samples })
-      const achieved = { A: torus.area, L: torus.length }
-      candidates.push({
-        curve: solved.curve,
-        rep: { g: rep.g, flip: rep.flip },
-        n: solved.n,
-        stratum: solved.stratum,
-        achieved,
-        residual:
-          (Math.abs(achieved.A - targetA) + Math.abs(achieved.L - targetL)) / (targetA + targetL),
-        tauPrime: new Complex(achieved.A, achieved.L).scale(1 / (4 * Math.PI)),
-      })
+      const key = `${rep.tauPrime.re.toFixed(9)},${rep.tauPrime.im.toFixed(9)}`
+      if (solvedAt.has(key)) continue
+      solvedAt.add(key)
+      const solution = solveRepresentative(rep.tauPrime, { g: rep.g, flip: rep.flip }, opts)
+      if (solution) candidates.push(solution.candidate)
     }
   }
   candidates.sort((a, b) => a.achieved.L - b.achieved.L)

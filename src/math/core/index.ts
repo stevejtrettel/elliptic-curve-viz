@@ -3,6 +3,7 @@
  * Exact integers (BigInt), Complex; Vec2/3/4 arrive with the hopf layer.
  */
 export * from './integers'
+export * from './polynomial'
 export * from './complex'
 export * from './vec'
 export * from './quaternion'

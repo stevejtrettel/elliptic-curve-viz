@@ -9,7 +9,7 @@ import * as THREE from 'three'
 import { PhysicalCamera, WebGLPathTracer } from 'three-gpu-pathtracer'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 
-import { isTraceBakeable, setSceneInstanceTotal } from '@/geometry'
+import { isTraceBakeable, setSceneInstanceTotal } from '@/geometry/bake-instanced'
 
 import type { CameraSpec, StudioSpec } from './specs'
 import { type StudioHandle, TONE_MAPPING, compileStudio, placeCamera, placeFloor } from './studio'
@@ -90,9 +90,12 @@ export class App {
     this.renderer.transmissionResolutionScale = 0.5
     this.mount = opts.mount ?? document.body
     this.fullWindow = !opts.mount
-    this.mount.appendChild(this.renderer.domElement)
+    // size BEFORE appending: setPixelRatio has left the canvas at 300·dpr backing
+    // pixels with no CSS width, and on a phone that bare 600px canvas widens the
+    // layout viewport — window.innerWidth would then read 600, not the device width
     const [w, h] = this.viewSize()
     this.renderer.setSize(w, h)
+    this.mount.appendChild(this.renderer.domElement)
     this.camera = new PhysicalCamera(45, w / h, 0.01, 500)
     // library defaults, restored by frame() when a studio has no dof spec
     this.noDof = { fStop: this.camera.fStop, focusDistance: this.camera.focusDistance }

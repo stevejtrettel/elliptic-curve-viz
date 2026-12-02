@@ -49,6 +49,24 @@ export function scaledGridEmbedding(scale: number): ProjectiveEmbedding {
   }
 }
 
+/**
+ * Grid embedding scaled so the affine patch always spans the SAME frame: the
+ * patch runs from −frame to +frame in x and z whatever p is, so raising p makes
+ * the picture denser instead of larger. The halo of points at infinity keeps a
+ * constant world-space `gap` outside the patch's corners, so it neither crowds
+ * a small grid nor drifts away from a large one.
+ */
+export function fittedGridEmbedding(p: number, frame = 3, gap = 0.6): ProjectiveEmbedding {
+  const half = (p - 1) / 2
+  const scale = half > 0 ? frame / half : frame
+  const radius = half * Math.SQRT2 * scale + gap
+  return (_p, pt) => {
+    if (pt[2] !== 0) return [pt[0] * scale, 0, pt[1] * scale]
+    const angle = infinityAngle(pt)
+    return [radius * Math.cos(angle), 0, radius * Math.sin(angle)]
+  }
+}
+
 /** Standard donut-torus embedding: affine on the torus, infinity on a halo. */
 export const torusEmbedding: ProjectiveEmbedding = (p, pt) => {
   if (pt[2] !== 0) return torusAffine(p, pt[0], pt[1], 2, 1)

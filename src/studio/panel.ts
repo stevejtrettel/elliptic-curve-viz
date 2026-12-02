@@ -49,6 +49,12 @@ function injectStyles(): void {
       border-radius:5px; padding:4px 6px; font-size:12px; }
     .cp-row input[type=color] { flex:0 0 40px; height:22px; padding:0; border:1px solid #44444a;
       border-radius:5px; background:#2c2c30; cursor:pointer; }
+    .cp-row input[type=text] { flex:1; min-width:0; background:#2c2c30; color:#e0e0e0; border:1px solid #44444a;
+      border-radius:5px; padding:4px 6px; font-size:12px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .cp-row input[type=text]:focus { outline:none; border-color:#6aa0ff; }
+    .cp-field.invalid input[type=text] { border-color:#e0625f; }
+    .cp-error { color:#e0625f; font-size:11px; margin:-4px 0 0 94px; }
+    .cp-error:empty { display:none; }
     .cp-btn { width:100%; padding:7px 10px; background:#34343a; color:#e0e0e0; border:1px solid #46464c;
       border-radius:6px; cursor:pointer; font-size:12px; font-family:inherit; transition:background 0.1s; }
     .cp-btn:hover { background:#3e3e45; }
@@ -101,6 +107,20 @@ export interface ToggleHandle {
   value: boolean
   set(v: boolean): void
   setLabel(label: string): void
+  /** Grey out and stop responding to clicks — for a knob the current state cannot support. */
+  setEnabled(on: boolean): void
+}
+
+export interface TextFieldSpec {
+  value: string
+  placeholder?: string
+}
+export interface TextFieldHandle {
+  value: string
+  set(v: string): void
+  /** Show a message under the field and mark it invalid; null clears both. */
+  setError(message: string | null): void
+  readonly row: HTMLElement
 }
 export interface ButtonHandle {
   setLabel(label: string): void
@@ -229,7 +249,9 @@ export class Tab {
     sw.className = 'cp-switch'
     row.append(lab, sw)
     let state = value
+    let enabled = true
     row.addEventListener('click', () => {
+      if (!enabled) return
       state = !state
       row.classList.toggle('on', state)
       onChange(state)
@@ -246,6 +268,58 @@ export class Tab {
       setLabel(l: string) {
         lab.textContent = l
       },
+      setEnabled(on: boolean) {
+        enabled = on
+        row.style.opacity = on ? '1' : '0.4'
+        row.style.cursor = on ? 'pointer' : 'default'
+      },
+    }
+  }
+
+  /**
+   * A typed text field, committed on Enter or on blur — NOT on every keystroke,
+   * since a commit here rebuilds a scene. The callback validates: return an
+   * error message to reject the input, or nothing to accept it.
+   */
+  textField(label: string, spec: TextFieldSpec, onCommit: (v: string) => string | null | void): TextFieldHandle {
+    const wrap = document.createElement('div')
+    wrap.className = 'cp-field'
+    const row = document.createElement('div')
+    row.className = 'cp-row'
+    const lab = document.createElement('label')
+    lab.textContent = label
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.value = spec.value
+    if (spec.placeholder) input.placeholder = spec.placeholder
+    const error = document.createElement('div')
+    error.className = 'cp-error'
+    row.append(lab, input)
+    wrap.append(row, error)
+
+    const setError = (message: string | null) => {
+      error.textContent = message ?? ''
+      wrap.classList.toggle('invalid', message !== null)
+    }
+    const commit = () => setError(onCommit(input.value) ?? null)
+
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') commit()
+      e.stopPropagation() // demos bind bare keys (r, g, …) — don't fire them while typing
+    })
+    input.addEventListener('blur', commit)
+    this.current.appendChild(wrap)
+
+    return {
+      get value() {
+        return input.value
+      },
+      set(v: string) {
+        input.value = v
+        commit()
+      },
+      setError,
+      row: wrap,
     }
   }
 

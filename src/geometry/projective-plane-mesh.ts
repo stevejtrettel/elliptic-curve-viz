@@ -6,13 +6,21 @@
  * as curves through the embedding (split at wraps for periodic embeddings).
  *
  * Unlike PointCloud/TubeSet this is a plain ℝ³ THREE.Group, NOT an
- * S3Renderable — the F_p view never touches S³. Plain meshes (no instancing)
- * keep it path-tracer compatible.
+ * S3Renderable — the F_p view never touches S³.
+ *
+ * SIZED FOR LARGE p. A curve over F_p has about p points but the plane it sits
+ * in has p²+p+1, so nothing here may touch the whole plane unless the caller
+ * actually asked for the background lattice: layers are drawn from their own
+ * point lists, and `plane.allPoints()` runs only when `background` is on. Each
+ * layer is one InstancedMesh sharing a sphere, with the merged trace bake that
+ * PointCloud uses (DESIGN §6 — the tracer has no instancing), so p ≈ 1000
+ * is a thousand instances and one draw call rather than a thousand meshes.
  */
 import * as THREE from 'three'
 
 import { ProjectivePlane, type ProjectivePoint } from '@/math/finite-field'
 
+import { TraceBaker } from './bake-instanced'
 import { colored, glass } from './materials'
 
 export interface PointLayer {
@@ -47,13 +55,16 @@ export interface ProjectivePlaneMeshOptions {
   gridLineRadius?: number
 }
 
-/** Normalize a layer point to a canonical "X,Y,Z" key ([x,y] → "x,y,1"). */
-function pointKey(pt: number[]): string {
-  if (pt.length === 2) return `${pt[0]},${pt[1]},1`
-  return `${pt[0]},${pt[1]},${pt[2]}`
+/** Read a layer point as homogeneous coordinates ([x, y] is shorthand for [x:y:1]). */
+function homogeneous(pt: number[]): ProjectivePoint {
+  return pt.length === 2 ? [pt[0]!, pt[1]!, 1] : [pt[0]!, pt[1]!, pt[2]!]
 }
 
 export class ProjectivePlaneMesh extends THREE.Group {
+  private readonly bakers: TraceBaker[] = []
+  /** Materials this mesh cloned (and therefore owns); layer materials are the caller's. */
+  private readonly ownedMaterials: THREE.Material[] = []
+
   constructor(plane: ProjectivePlane, options: ProjectivePlaneMeshOptions = {}) {
     super()
 
@@ -70,38 +81,35 @@ export class ProjectivePlaneMesh extends THREE.Group {
       gridLineRadius = 0.02,
     } = options
 
-    // Pre-build lookup sets and shared geometry per layer.
-    const compiled = layers.map((layer) => ({
-      set: new Set(layer.points.map((pt) => pointKey(pt as number[]))),
-      geom: new THREE.SphereGeometry(layer.radius, 16, 16),
-      material: layer.material,
-    }))
-
-    const bgGeom = new THREE.SphereGeometry(bgRadius, 16, 16)
-    const infBgMat = infinityBgMaterial ?? bgMaterial
-    const infBgGeom = infinityBgRadius ? new THREE.SphereGeometry(infinityBgRadius, 16, 16) : bgGeom
-
-    // Place the points — last matching layer wins; unclaimed points get the
-    // background treatment, or are skipped entirely when background is off.
-    for (const { proj, pos, isInfinity } of plane.allPoints()) {
-      const key = `${proj[0]},${proj[1]},${proj[2]}`
-      let geom: THREE.SphereGeometry | null = null
-      let mat: THREE.Material | null = null
-      for (let i = compiled.length - 1; i >= 0; i--) {
-        if (compiled[i]!.set.has(key)) {
-          geom = compiled[i]!.geom
-          mat = compiled[i]!.material
-          break
-        }
+    // Claim points for layers, LAST layer winning: walk backwards and skip
+    // anything a later layer already took (this also de-duplicates a layer
+    // against itself). Points are canonicalized first, so [2:2:2] and [1:1:1]
+    // are recognized as the same point of P²(F_p).
+    const claimed = new Set<string>()
+    const perLayer: THREE.Vector3[][] = layers.map(() => [])
+    for (let i = layers.length - 1; i >= 0; i--) {
+      for (const raw of layers[i]!.points) {
+        const pt = plane.field.normalize(homogeneous(raw as number[]))
+        const key = pt.join(',')
+        if (claimed.has(key)) continue
+        claimed.add(key)
+        const [x, y, z] = plane.pointAt(pt)
+        perLayer[i]!.push(new THREE.Vector3(x, y, z))
       }
-      if (!geom) {
-        if (!background) continue
-        geom = isInfinity ? infBgGeom : bgGeom
-        mat = isInfinity ? infBgMat : bgMaterial
+    }
+    layers.forEach((layer, i) => this.addPoints(perLayer[i]!, layer.radius, layer.material))
+
+    // The background lattice is the only thing that costs O(p²) — it is p²+p+1
+    // spheres by definition, so it is off by default and impractical past small p.
+    if (background) {
+      const affine: THREE.Vector3[] = []
+      const atInfinity: THREE.Vector3[] = []
+      for (const { proj, pos, isInfinity } of plane.allPoints()) {
+        if (claimed.has(proj.join(','))) continue
+        ;(isInfinity ? atInfinity : affine).push(new THREE.Vector3(pos[0], pos[1], pos[2]))
       }
-      const mesh = new THREE.Mesh(geom, mat!)
-      mesh.position.set(pos[0], pos[1], pos[2])
-      this.add(mesh)
+      this.addPoints(affine, bgRadius, bgMaterial)
+      this.addPoints(atInfinity, infinityBgRadius ?? bgRadius, infinityBgMaterial ?? bgMaterial)
     }
 
     const p = plane.field.p
@@ -172,11 +180,55 @@ export class ProjectivePlaneMesh extends THREE.Group {
     }
   }
 
-  /** Release every geometry this group built (materials are caller-owned). */
+  /**
+   * One InstancedMesh for a set of same-colored, same-sized points.
+   *
+   * The color contract is bake-instanced.ts's: the trace bake reads each
+   * sphere's color from `instanceColor` and forces the material white. So the
+   * layer's color is copied onto the instances and the material is cloned with
+   * a white base — live rendering multiplies the two back to the original
+   * color, and the two modes agree. The radius rides in the instance SCALE (not
+   * the sphere's own radius) for the same reason: the bake rebuilds the sphere
+   * from a unit template and applies the instance matrix.
+   */
+  private addPoints(positions: THREE.Vector3[], radius: number, material: THREE.Material): void {
+    if (positions.length === 0) return
+
+    const source = material as THREE.MeshStandardMaterial
+    const tint = source.color ? source.color.clone() : new THREE.Color(1, 1, 1)
+    const base = material.clone() as THREE.MeshStandardMaterial
+    if (base.color) base.color.setRGB(1, 1, 1)
+    this.ownedMaterials.push(base)
+
+    const mesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 16, 16), base, positions.length)
+    const dummy = new THREE.Object3D()
+    for (let i = 0; i < positions.length; i++) {
+      dummy.position.copy(positions[i]!)
+      dummy.scale.setScalar(radius)
+      dummy.updateMatrix()
+      mesh.setMatrixAt(i, dummy.matrix)
+      mesh.setColorAt(i, tint)
+    }
+    mesh.instanceMatrix.needsUpdate = true
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+    mesh.computeBoundingSphere()
+    this.add(mesh)
+    this.bakers.push(new TraceBaker(this, () => mesh))
+  }
+
+  /** Swap the instanced points for their merged bake (the tracer has no instancing). */
+  setMode(mode: 'live' | 'trace'): void {
+    for (const baker of this.bakers) baker.setMode(mode)
+  }
+
+  /** Release every geometry and cloned material this group built. */
   dispose(): void {
+    for (const baker of this.bakers) baker.dispose()
     this.traverse((obj) => {
       if (obj instanceof THREE.Mesh) obj.geometry.dispose()
+      if (obj instanceof THREE.InstancedMesh) obj.dispose()
     })
+    for (const material of this.ownedMaterials) material.dispose()
   }
 }
 

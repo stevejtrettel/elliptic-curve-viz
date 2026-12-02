@@ -6,4 +6,7 @@
  */
 export * from './field'
 export * from './curve'
+export * from './cubic'
+export * from './group'
+export * from './traces'
 export * from './plane'
